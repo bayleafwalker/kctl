@@ -50,8 +50,14 @@ A no-follow, nonblocking open requires a regular file. The bytes are deserialize
 into an in-memory SQLite connection with `trusted_schema=OFF` and `query_only=ON`.
 The source file is never opened as a SQLite database and cannot gain sidecars.
 
-The accepted source shape is knowledge schema version 9, with the exact known
-tables, column names/types and integer primary-key identities. Actual row identities must also be unique
+The accepted source shapes are knowledge schema version 9 and explicitly
+recognized historical versions 3, 6 and 7, with exact version-specific tables,
+column names/types and integer primary-key identities. Version 3 predates
+stream labels and the scoped extractor table; those missing fields are not
+synthesized. Versions 6 and 7 preserve the historical stream-column spelling
+where supported, including both columns when present. A conflicting dual-column
+value is reported, not merged or overwritten. Other versions and shapes are
+refused. Actual row identities must also be unique
 integers; a declared SQLite primary key alone does not prove this. Unknown tables,
 views, triggers, virtual tables, extra/hidden columns and newer versions are
 refused rather than silently omitted. SQLite integrity checking must pass.
@@ -59,7 +65,7 @@ This shape check is not a proof that all historical constraints or workflows
 were followed.
 
 Coverage includes every row and column in `schema_version`, `knowledge_candidate`,
-`knowledge_entry`, `extractor_state`, `extractor_state_v2` and `sqlite_sequence`.
+`knowledge_entry`, `extractor_state`, `extractor_state_v2` (when recorded) and `sqlite_sequence`.
 At most 100,000 total rows are admitted, including schema and allocation counters.
 Candidates with NULL sprintctl identities and authored `source_origin` values,
 and tenet/direction publications, remain represented. No transfer-v1 category
@@ -92,7 +98,10 @@ Traversal is linear in the number of entries; findings are bounded by three
 times the total row bound. No source inconsistency is repaired or hidden.
 
 A report exits successfully when source coverage can be computed, even when
-`publication_consistency=inconsistent`. Invalid, changed or unsupported source
+`publication_consistency=inconsistent`. `publication_stream_coverage` is
+`not-recorded` for version 3 and `checked` for the other supported shapes.
+For version 3, a report with no known publication findings is `partial`, not
+`consistent`; absent stream labels are not evidence of stream consistency. Invalid, changed or unsupported source
 bytes fail with a controlled error and no partial JSON output. Consistent
 publication relationships do not establish historical reviewer authenticity,
 source completeness, extraction-watermark correctness or destination admission.

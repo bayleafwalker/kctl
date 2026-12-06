@@ -78,12 +78,44 @@ def _digest(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")).hexdigest()
 
 
-def _schema(conn: sqlite3.Connection) -> str:
+def _historical_columns(version: int, entry_names: set[str]) -> dict[str, str]:
+    """Explicit source profiles; never upgrade or infer missing authored fields."""
+    columns = dict(_COLUMNS)
+    if version == _SCHEMA_VERSION:
+        return columns
+    if version not in {3, 6, 7}:
+        raise SourcePreflightError("unsupported snapshot schema version")
+    columns["knowledge_candidate"] = columns["knowledge_candidate"].replace(" source_origin", "")
+    if version == 3:
+        columns["knowledge_candidate"] = columns["knowledge_candidate"].replace(" candidate_kind", "")
+        columns["knowledge_entry"] = columns["knowledge_entry"].replace(" source_kind", "")
+        del columns["extractor_state_v2"]
+    elif "source_candidate_kind" in entry_names:
+        if "source_kind" in entry_names:
+            # An observed historical dual-column shape. Preserve both; report
+            # divergence instead of silently choosing the newer spelling.
+            columns["knowledge_entry"] += " source_candidate_kind"
+        elif version == 6:
+            columns["knowledge_entry"] = columns["knowledge_entry"].replace("source_kind", "source_candidate_kind")
+    return columns
+
+
+def _schema(conn: sqlite3.Connection) -> tuple[str, int, dict[str, str]]:
     objects = conn.execute("SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type, name").fetchall()
     tables = {row[1] for row in objects if row[0] == "table"}
-    if tables != _COLUMNS.keys() or any(row[0] not in {"table", "index"} for row in objects):
+    if "schema_version" not in tables or any(row[0] not in {"table", "index"} for row in objects):
         raise SourcePreflightError("unsupported snapshot schema objects")
-    for table, names in _COLUMNS.items():
+    if any(row[0] == "table" and (not isinstance(row[3], str) or not row[3].upper().startswith("CREATE TABLE")) for row in objects):
+        raise SourcePreflightError("snapshot tables must be ordinary SQLite tables")
+    versions = conn.execute("SELECT version FROM schema_version LIMIT 2").fetchall()
+    if len(versions) != 1 or type(versions[0][0]) is not int:
+        raise SourcePreflightError("unsupported snapshot schema version")
+    version = versions[0][0]
+    entry_names = {row[1] for row in conn.execute('PRAGMA table_xinfo("knowledge_entry")')}
+    profile = _historical_columns(version, entry_names)
+    if tables != profile.keys():
+        raise SourcePreflightError("unsupported snapshot schema objects")
+    for table, names in profile.items():
         columns = conn.execute(f'PRAGMA table_xinfo("{table}")').fetchall()
         if {row[1] for row in columns} != set(names.split()) or any(row[6] for row in columns):
             raise SourcePreflightError("unsupported snapshot columns")
@@ -93,26 +125,22 @@ def _schema(conn: sqlite3.Connection) -> str:
                 expected = ""
             if row[2].upper() != expected or row[5] != int(row[1] == "id"):
                 raise SourcePreflightError("unsupported snapshot column types or identity")
-        definition = next(row[3] for row in objects if row[0] == "table" and row[1] == table)
-        if not definition.upper().startswith("CREATE TABLE"):
-            raise SourcePreflightError("snapshot tables must be ordinary SQLite tables")
-    if conn.execute("SELECT version FROM schema_version").fetchall() != [(_SCHEMA_VERSION,)]:
-        raise SourcePreflightError("snapshot must have knowledge schema version 9")
-    return _digest({"domain": "kctl-source-schema/v1", "objects": [[_cell(value) for value in row] for row in objects]})
+    digest = _digest({"domain": "kctl-source-schema/v1", "objects": [[_cell(value) for value in row] for row in objects]})
+    return digest, version, profile
 
 
 def _report(conn: sqlite3.Connection, raw_sha256: str, byte_count: int) -> dict[str, Any]:
-    schema_digest = _schema(conn)
+    schema_digest, version, profile = _schema(conn)
     if conn.execute("PRAGMA integrity_check(1)").fetchall() != [("ok",)]:
         raise SourcePreflightError("snapshot failed SQLite integrity checking")
-    counts = {table: conn.execute(f'SELECT count(*) FROM "{table}"').fetchone()[0] for table in _COLUMNS}
+    counts = {table: conn.execute(f'SELECT count(*) FROM "{table}"').fetchone()[0] for table in profile}
     if sum(counts.values()) > _MAX_ROWS:
         raise SourcePreflightError("snapshot exceeds the 100,000 row bound")
     records = []
     candidates: dict[int, dict[str, Any]] = {}
     entries: dict[int, dict[str, Any]] = {}
     origins_without_sprintctl_identity = 0
-    for table, names in sorted(_COLUMNS.items()):
+    for table, names in sorted(profile.items()):
         columns = sorted(names.split())
         select = ",".join(f'"{name}"' for name in columns)
         ordering = '"id"' if "id" in columns else ('"name"' if table == "sqlite_sequence" else '"version"')
@@ -126,11 +154,11 @@ def _report(conn: sqlite3.Connection, raw_sha256: str, byte_count: int) -> dict[
                     raise SourcePreflightError("snapshot must have unique integer row identity")
                 identities.add(identity)
             if table == "knowledge_candidate":
-                candidates[value["id"]] = {key: value[key] for key in ("status", "candidate_kind")}
+                candidates[value["id"]] = {key: value[key] for key in ("status", "candidate_kind") if key in value}
                 if value["source_event_id"] is None or value["source_sprint_id"] is None:
                     origins_without_sprintctl_identity += 1
             elif table == "knowledge_entry":
-                entries[value["id"]] = {key: value[key] for key in ("candidate_id", "superseded_by", "source_kind")}
+                entries[value["id"]] = {key: value[key] for key in ("candidate_id", "superseded_by", "source_kind", "source_candidate_kind") if key in value}
     findings: list[dict[str, Any]] = []
 
     def finding(code: str, table: str, identity: int) -> None:
@@ -139,11 +167,14 @@ def _report(conn: sqlite3.Connection, raw_sha256: str, byte_count: int) -> dict[
     publications: dict[int, int] = {}
     for entry_id, entry in entries.items():
         candidate = candidates.get(entry["candidate_id"])
+        stored_kinds = [entry[key] for key in ("source_kind", "source_candidate_kind") if key in entry]
+        if len(stored_kinds) == 2 and stored_kinds[0] != stored_kinds[1]:
+            finding("stream-column-conflict", "knowledge_entry", entry_id)
         if candidate is None:
             finding("missing-candidate", "knowledge_entry", entry_id)
         else:
             publications[entry["candidate_id"]] = publications.get(entry["candidate_id"], 0) + 1
-            if entry["source_kind"] != candidate["candidate_kind"]:
+            if "candidate_kind" in candidate and any(kind != candidate["candidate_kind"] for kind in stored_kinds):
                 finding("stream-mismatch", "knowledge_entry", entry_id)
         if entry["superseded_by"] is not None and entry["superseded_by"] not in entries:
             finding("missing-supersession-target", "knowledge_entry", entry_id)
@@ -175,7 +206,7 @@ def _report(conn: sqlite3.Connection, raw_sha256: str, byte_count: int) -> dict[
         "live_tail_coverage_established": False,
         "snapshot_sha256": raw_sha256,
         "snapshot_byte_count": byte_count,
-        "knowledge_schema_version": _SCHEMA_VERSION,
+        "knowledge_schema_version": version,
         "schema_sha256": schema_digest,
         "schema_digest_domain": "kctl-source-schema/v1",
         "row_digest_domain": "kctl-source-row/v1",
@@ -183,7 +214,8 @@ def _report(conn: sqlite3.Connection, raw_sha256: str, byte_count: int) -> dict[
         "table_counts": counts,
         "candidates_without_sprintctl_identity": origins_without_sprintctl_identity,
         "records": records,
-        "publication_consistency": "inconsistent" if findings else "consistent",
+        "publication_consistency": "inconsistent" if findings else "partial" if version == 3 else "consistent",
+        "publication_stream_coverage": "not-recorded" if version == 3 else "checked",
         "findings": findings,
     }
 
