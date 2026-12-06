@@ -246,3 +246,61 @@ def test_real_module_entrypoint_never_bootstraps_configured_store(tmp_path, monk
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout)["snapshot_sha256"] == digest
     assert not missing.parent.exists()
+
+
+@pytest.mark.parametrize("version,variant", [(3, "none"), (6, "canonical"), (6, "legacy"), (6, "both"), (7, "canonical"), (7, "both")])
+def test_exact_historical_shapes_preserve_every_row_and_column(tmp_path, monkeypatch, version, variant):
+    # Migrations build the original shape, never an upgraded copy of a source.
+    monkeypatch.setattr(db, "_MIGRATIONS", db._MIGRATIONS[:version])
+    with _database() as conn:
+        conn.execute("INSERT INTO knowledge_candidate(source_event_id,source_sprint_id,event_type,summary,status,extracted_at) VALUES (1,2,'decision','private','published',?)", (NOW,))
+        conn.execute("INSERT INTO knowledge_entry(candidate_id,title,body,category,source_sprint,created_at) VALUES (1,'private','private','decision','2',?)", (NOW,))
+        if variant == "legacy":
+            conn.execute("ALTER TABLE knowledge_entry RENAME COLUMN source_kind TO source_candidate_kind")
+        elif variant == "both":
+            conn.execute("ALTER TABLE knowledge_entry ADD COLUMN source_candidate_kind TEXT DEFAULT 'coordination'")
+        conn.commit()
+        path, digest = _freeze(conn, tmp_path)
+        tables = [row[0] for row in conn.execute("SELECT name FROM sqlite_schema WHERE type='table'")]
+        counts = {table: conn.execute(f'SELECT count(*) FROM "{table}"').fetchone()[0] for table in tables}
+    original = path.read_bytes()
+    result = source.preflight(path, digest)
+    assert result["knowledge_schema_version"] == version
+    assert result["table_counts"] == counts
+    assert result["row_count"] == len(result["records"]) == sum(counts.values())
+    assert result["publication_stream_coverage"] == ("not-recorded" if version == 3 else "checked")
+    assert result["publication_consistency"] == ("partial" if version == 3 else "inconsistent" if variant == "both" else "consistent")
+    if variant == "both":
+        assert "stream-column-conflict" in {finding["code"] for finding in result["findings"]}
+    assert result["cutover_authorized"] is False
+    assert path.read_bytes() == original
+    assert "private" not in json.dumps(result)
+
+
+def test_historical_profile_does_not_admit_arbitrary_columns(tmp_path, monkeypatch):
+    monkeypatch.setattr(db, "_MIGRATIONS", db._MIGRATIONS[:6])
+    with _database() as conn:
+        conn.execute("ALTER TABLE knowledge_entry ADD COLUMN unrecognized TEXT")
+        conn.commit()
+        path, digest = _freeze(conn, tmp_path)
+    with pytest.raises(source.SourcePreflightError, match="schema|columns"):
+        source.preflight(path, digest)
+
+
+def test_dual_stream_columns_are_independently_bound_to_row_digest(tmp_path, monkeypatch):
+    monkeypatch.setattr(db, "_MIGRATIONS", db._MIGRATIONS[:6])
+    with _database() as conn:
+        conn.execute("INSERT INTO knowledge_candidate(source_event_id,source_sprint_id,event_type,summary,status,extracted_at) VALUES (1,2,'decision','private','published',?)", (NOW,))
+        conn.execute("INSERT INTO knowledge_entry(candidate_id,title,body,category,source_sprint,created_at) VALUES (1,'private','private','decision','2',?)", (NOW,))
+        conn.execute("ALTER TABLE knowledge_entry ADD COLUMN source_candidate_kind TEXT DEFAULT 'durable'")
+        conn.commit()
+        path, digest = _freeze(conn, tmp_path)
+        before = source.preflight(path, digest)
+        conn.execute("UPDATE knowledge_entry SET source_candidate_kind='coordination'")
+        conn.commit()
+        path, digest = _freeze(conn, tmp_path)
+        after = source.preflight(path, digest)
+    assert before["publication_consistency"] == "consistent"
+    assert after["publication_consistency"] == "inconsistent"
+    assert before["schema_sha256"] == after["schema_sha256"]
+    assert [r for r in before["records"] if r["table"] == "knowledge_entry"] != [r for r in after["records"] if r["table"] == "knowledge_entry"]
