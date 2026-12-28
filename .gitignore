@@ -12,3 +12,8 @@ build/
 # NDJSON audit shards from auditctl 0.1.8 hook output (index already ignored above;
 # not committed in this repo)
 _artifacts/*/audit*/
+# local state of the agent tools; never commit
+.sprintctl/authority-command-outbox.db
+.sprintctl/authority-command-outbox*.db-shm
+.sprintctl/authority-command-outbox*.db-wal
+.sprintctl/authority-terminal-decisions
